@@ -62,8 +62,12 @@ func NullBulkString() Value {
 	return Value{Type: BulkString, Null: true}
 }
 
-// ArrayValue returns a RESP array holding the given elements.
+// ArrayValue returns a RESP array holding the given elements. Calling it with
+// no arguments yields an empty (non-null) array.
 func ArrayValue(items ...Value) Value {
+	if items == nil {
+		items = []Value{}
+	}
 	return Value{Type: Array, Array: items}
 }
 
