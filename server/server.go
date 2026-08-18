@@ -1,7 +1,9 @@
 // Package server implements a TCP server that speaks RESP and dispatches the
-// commands it understands. At present the recognized commands are PING and
-// ECHO; the connection handling and command framing are structured so further
-// commands can be added without changing the transport layer.
+// commands it understands: the connection-level PING and ECHO, and the
+// keyspace commands GET, SET, DEL, EXISTS and KEYS. Every connection shares a
+// single in-memory keyspace; the connection handling and command framing are
+// structured so further commands can be added without changing the transport
+// layer.
 package server
 
 import (
@@ -16,8 +18,9 @@ import (
 
 // Server accepts connections on a listener and serves RESP commands.
 type Server struct {
-	ln  net.Listener
-	log *log.Logger
+	ln    net.Listener
+	log   *log.Logger
+	store *store
 }
 
 // New returns a Server bound to addr (for example ":6380"). The listener is
@@ -30,7 +33,7 @@ func New(addr string, logger *log.Logger) (*Server, error) {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &Server{ln: ln, log: logger}, nil
+	return &Server{ln: ln, log: logger, store: newStore()}, nil
 }
 
 // Addr returns the address the server is listening on.
@@ -71,7 +74,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 		}
 
-		reply := dispatch(v)
+		reply := s.dispatch(v)
 		if err := w.WriteValue(reply); err != nil {
 			s.log.Printf("write to %s: %v", conn.RemoteAddr(), err)
 			return
@@ -96,8 +99,9 @@ func command(v resp.Value) (name string, args []string, ok bool) {
 	return strings.ToUpper(parts[0]), parts[1:], true
 }
 
-// dispatch evaluates a request and returns the reply value.
-func dispatch(v resp.Value) resp.Value {
+// dispatch evaluates a request against the server's keyspace and returns the
+// reply value.
+func (s *Server) dispatch(v resp.Value) resp.Value {
 	name, args, ok := command(v)
 	if !ok {
 		return resp.ErrorValue("ERR malformed request")
@@ -108,6 +112,16 @@ func dispatch(v resp.Value) resp.Value {
 		return ping(args)
 	case "ECHO":
 		return echo(args)
+	case "GET":
+		return s.get(args)
+	case "SET":
+		return s.set(args)
+	case "DEL":
+		return s.del(args)
+	case "EXISTS":
+		return s.exists(args)
+	case "KEYS":
+		return s.keys(args)
 	default:
 		return resp.ErrorValue("ERR unknown command '" + name + "'")
 	}
@@ -129,4 +143,48 @@ func echo(args []string) resp.Value {
 		return resp.ErrorValue("ERR wrong number of arguments for 'echo' command")
 	}
 	return resp.BulkStringValue(args[0])
+}
+
+func (s *Server) get(args []string) resp.Value {
+	if len(args) != 1 {
+		return resp.ErrorValue("ERR wrong number of arguments for 'get' command")
+	}
+	if v, ok := s.store.get(args[0]); ok {
+		return resp.BulkStringValue(v)
+	}
+	return resp.NullBulkString()
+}
+
+func (s *Server) set(args []string) resp.Value {
+	if len(args) != 2 {
+		return resp.ErrorValue("ERR wrong number of arguments for 'set' command")
+	}
+	s.store.set(args[0], args[1])
+	return resp.SimpleStringValue("OK")
+}
+
+func (s *Server) del(args []string) resp.Value {
+	if len(args) == 0 {
+		return resp.ErrorValue("ERR wrong number of arguments for 'del' command")
+	}
+	return resp.IntegerValue(int64(s.store.del(args...)))
+}
+
+func (s *Server) exists(args []string) resp.Value {
+	if len(args) == 0 {
+		return resp.ErrorValue("ERR wrong number of arguments for 'exists' command")
+	}
+	return resp.IntegerValue(int64(s.store.exists(args...)))
+}
+
+func (s *Server) keys(args []string) resp.Value {
+	if len(args) != 1 {
+		return resp.ErrorValue("ERR wrong number of arguments for 'keys' command")
+	}
+	matched := s.store.keys(args[0])
+	items := make([]resp.Value, len(matched))
+	for i, k := range matched {
+		items[i] = resp.BulkStringValue(k)
+	}
+	return resp.ArrayValue(items...)
 }

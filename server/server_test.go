@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -82,5 +83,81 @@ func TestErrors(t *testing.T) {
 	}
 	if got := request(t, r, w, "ECHO", "a", "b"); got.Type != resp.Error {
 		t.Errorf("ECHO with two args: got %+v, want an error", got)
+	}
+}
+
+func TestSetGet(t *testing.T) {
+	r, w := newTestServer(t)
+
+	if got := request(t, r, w, "GET", "missing"); !got.Null {
+		t.Errorf("GET missing: got %+v, want null bulk", got)
+	}
+	if got := request(t, r, w, "SET", "k", "v"); !reflect.DeepEqual(got, resp.SimpleStringValue("OK")) {
+		t.Errorf("SET k v: got %+v, want +OK", got)
+	}
+	if got := request(t, r, w, "GET", "k"); !reflect.DeepEqual(got, resp.BulkStringValue("v")) {
+		t.Errorf("GET k: got %+v, want bulk \"v\"", got)
+	}
+	// A second SET overwrites, and the keyspace is shared across requests.
+	if got := request(t, r, w, "SET", "k", "v2"); got.Type != resp.SimpleString {
+		t.Errorf("SET k v2: got %+v, want +OK", got)
+	}
+	if got := request(t, r, w, "GET", "k"); !reflect.DeepEqual(got, resp.BulkStringValue("v2")) {
+		t.Errorf("GET k after overwrite: got %+v, want bulk \"v2\"", got)
+	}
+}
+
+func TestDelExists(t *testing.T) {
+	r, w := newTestServer(t)
+
+	request(t, r, w, "SET", "a", "1")
+	request(t, r, w, "SET", "b", "2")
+
+	if got := request(t, r, w, "EXISTS", "a", "b", "a"); !reflect.DeepEqual(got, resp.IntegerValue(3)) {
+		t.Errorf("EXISTS a b a: got %+v, want :3", got)
+	}
+	if got := request(t, r, w, "DEL", "a", "missing", "b"); !reflect.DeepEqual(got, resp.IntegerValue(2)) {
+		t.Errorf("DEL a missing b: got %+v, want :2", got)
+	}
+	if got := request(t, r, w, "EXISTS", "a"); !reflect.DeepEqual(got, resp.IntegerValue(0)) {
+		t.Errorf("EXISTS a after DEL: got %+v, want :0", got)
+	}
+}
+
+func TestKeys(t *testing.T) {
+	r, w := newTestServer(t)
+
+	request(t, r, w, "SET", "user:1", "a")
+	request(t, r, w, "SET", "user:2", "b")
+	request(t, r, w, "SET", "session", "c")
+
+	got := request(t, r, w, "KEYS", "user:*")
+	if got.Type != resp.Array {
+		t.Fatalf("KEYS user:*: got %+v, want an array", got)
+	}
+	names := make([]string, len(got.Array))
+	for i, item := range got.Array {
+		names[i] = item.Str
+	}
+	sort.Strings(names)
+	if !reflect.DeepEqual(names, []string{"user:1", "user:2"}) {
+		t.Errorf("KEYS user:*: got %v, want [user:1 user:2]", names)
+	}
+}
+
+func TestKeyspaceArgErrors(t *testing.T) {
+	r, w := newTestServer(t)
+
+	for _, parts := range [][]string{
+		{"GET"},
+		{"GET", "a", "b"},
+		{"SET", "a"},
+		{"DEL"},
+		{"EXISTS"},
+		{"KEYS"},
+	} {
+		if got := request(t, r, w, parts...); got.Type != resp.Error {
+			t.Errorf("%v: got %+v, want an error", parts, got)
+		}
 	}
 }
