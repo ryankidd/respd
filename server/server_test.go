@@ -1,11 +1,13 @@
 package server
 
 import (
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"reflect"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -160,4 +162,73 @@ func TestKeyspaceArgErrors(t *testing.T) {
 			t.Errorf("%v: got %+v, want an error", parts, got)
 		}
 	}
+}
+
+// TestConcurrentConnections opens several TCP connections at once and runs a
+// SET/GET cycle on each. Every goroutine writes a key only it knows about and
+// reads it back, checking that replies are correct under contention on the
+// shared keyspace. The test is designed to surface data races when run with
+// the race detector.
+func TestConcurrentConnections(t *testing.T) {
+	srv, err := New("127.0.0.1:0", log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	go srv.Serve()
+	t.Cleanup(func() { srv.Close() })
+
+	const clients = 25
+	const rounds = 50
+
+	var wg sync.WaitGroup
+	for c := 0; c < clients; c++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+
+			conn, err := net.DialTimeout("tcp", srv.Addr().String(), 2*time.Second)
+			if err != nil {
+				t.Errorf("dial: %v", err)
+				return
+			}
+			defer conn.Close()
+
+			r := resp.NewReader(conn)
+			w := resp.NewWriter(conn)
+
+			for i := 0; i < rounds; i++ {
+				key := fmt.Sprintf("c%d:k%d", id, i)
+				val := fmt.Sprintf("v%d", i)
+
+				if got := requestConcurrent(t, r, w, "SET", key, val); got.Type != resp.SimpleString || got.Str != "OK" {
+					t.Errorf("client %d round %d SET: got %+v, want +OK", id, i, got)
+					return
+				}
+				if got := requestConcurrent(t, r, w, "GET", key); got.Type != resp.BulkString || got.Str != val {
+					t.Errorf("client %d round %d GET: got %+v, want bulk %q", id, i, got, val)
+					return
+				}
+			}
+		}(c)
+	}
+	wg.Wait()
+}
+
+// requestConcurrent is a minimal copy of request that does not call t.Helper,
+// so failures are attributed to the goroutine rather than this function.
+func requestConcurrent(t *testing.T, r *resp.Reader, w *resp.Writer, parts ...string) resp.Value {
+	items := make([]resp.Value, len(parts))
+	for i, p := range parts {
+		items[i] = resp.BulkStringValue(p)
+	}
+	if err := w.WriteValue(resp.ArrayValue(items...)); err != nil {
+		t.Errorf("write %v: %v", parts, err)
+		return resp.Value{}
+	}
+	reply, err := r.ReadValue()
+	if err != nil {
+		t.Errorf("read reply for %v: %v", parts, err)
+		return resp.Value{}
+	}
+	return reply
 }

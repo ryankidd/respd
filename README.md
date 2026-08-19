@@ -9,9 +9,11 @@ against any particular client.
 
 ## Status
 
-Early. The protocol codec is complete, and the server currently answers `PING`
-and `ECHO`. Command dispatch is structured so the transport layer stays fixed as
-more commands are added.
+Early. The protocol codec is complete, and the server answers `PING`, `ECHO`,
+`GET`, `SET`, `DEL`, `EXISTS`, and `KEYS` over a shared in-memory keyspace.
+Each connection is served in its own goroutine, and the keyspace is guarded by
+a mutex so concurrent clients see a consistent view. Command dispatch is
+structured so the transport layer stays fixed as more commands are added.
 
 ## Build and run
 
@@ -32,6 +34,17 @@ redis-cli -p 6380 ping "hello there"
 # "hello there"
 redis-cli -p 6380 echo world
 # "world"
+
+redis-cli -p 6380 set user:1 alice
+# OK
+redis-cli -p 6380 get user:1
+# "alice"
+redis-cli -p 6380 exists user:1 user:2
+# (integer) 1
+redis-cli -p 6380 del user:1
+# (integer) 1
+redis-cli -p 6380 keys user:*
+# 1) "user:1"
 ```
 
 Any command the server does not recognize returns a RESP error.
@@ -44,7 +57,9 @@ go test ./...
 
 The `resp` package tests drive the reader and writer directly with round-trip
 encode/decode cases, including the null bulk string and null array. The `server`
-package tests exercise `PING` and `ECHO` over a real loopback connection.
+package tests exercise every command over a real loopback connection, including
+a concurrent multi-client SET/GET cycle designed to surface data races under
+the race detector (`go test -race`).
 
 ## Layout
 
